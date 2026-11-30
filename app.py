@@ -7,12 +7,13 @@ import random
 import string
 from pathlib import Path
 from io import BytesIO
+import pandas as pd
 
 # ==================== PAGE CONFIG ====================
 st.set_page_config(
-    page_title="Excel Unlocker",
+    page_title="Excel Unlocker + Editor",
     page_icon="🔓",
-    layout="centered"
+    layout="wide"          # better for table
 )
 
 # ==================== HELPER FUNCTIONS ====================
@@ -56,7 +57,7 @@ def remove_excel_protection(file_bytes: bytes, filename: str, remove_vba: bool =
             content = re.sub(r"<fileSharing[^>]*?/>", "", content, flags=re.IGNORECASE)
             workbook_xml.write_text(content, encoding="utf-8")
 
-        # 3. VBA protection (simple method)
+        # 3. VBA protection
         if remove_vba:
             vba_bin = tmpdir / "xl" / "vbaProject.bin"
             if vba_bin.exists():
@@ -88,6 +89,7 @@ defaults = {
     "pending_email": None,
     "unlocked_bytes": None,
     "unlocked_name": None,
+    "df": None,                 # for editable table
 }
 for key, value in defaults.items():
     if key not in st.session_state:
@@ -152,19 +154,13 @@ if not st.session_state.logged_in:
 else:
     st.sidebar.success(f"Logged in as:\n**{st.session_state.user_email}**")
     if st.sidebar.button("Logout", use_container_width=True):
-        st.session_state.logged_in = False
-        st.session_state.user_email = None
-        st.session_state.unlocked_bytes = None
-        st.session_state.unlocked_name = None
-        st.session_state.code_sent = False
-        st.session_state.verification_code = None
-        st.session_state.pending_email = None
+        for key in defaults:
+            st.session_state[key] = defaults[key]
         st.rerun()
 
-# Support the Writer
+# Support
 st.sidebar.markdown("---")
 st.sidebar.subheader("💖 Support the Writer")
-st.sidebar.markdown("If this tool helped you, consider buying me a coffee!")
 st.sidebar.markdown(
     '''
     <a href="https://www.buymeacoffee.com/itmasterngw" target="_blank">
@@ -181,22 +177,20 @@ st.sidebar.markdown(
 # Main App
 # ======================
 if not st.session_state.logged_in:
-    st.title("🔓 Excel Unlocker")
+    st.title("🔓 Excel Unlocker + Editor")
     st.info("👈 Please login with your email in the sidebar to continue.")
     st.stop()
 
-st.title("🔓 Excel Unlocker")
+st.title("🔓 Excel Unlocker + Editable Table")
 st.markdown(f"Welcome, **{st.session_state.user_email}**!")
 
 st.divider()
 
 st.markdown("""
-**What this tool removes:**
-- Worksheet protection (edit lock)
-- Workbook structure protection
-- VBA project password (optional)
-
-**Note:** It does **not** remove the password required to *open* the file.
+**What this tool does:**
+- Removes worksheet / workbook protection
+- Optionally removes VBA project password
+- Lets you **view and edit** the unlocked data in an Excel-like table
 """)
 
 uploaded_file = st.file_uploader(
@@ -225,21 +219,23 @@ if uploaded_file is not None:
                 st.session_state.unlocked_bytes = unlocked_bytes
                 st.session_state.unlocked_name = unlocked_name
 
-                st.success("✅ File unlocked successfully!")
+                # Load into pandas for editable table
+                try:
+                    df = pd.read_excel(BytesIO(unlocked_bytes), engine="openpyxl")
+                    st.session_state.df = df
+                except Exception as e:
+                    st.warning(f"Could not load data into table: {e}")
+                    st.session_state.df = None
 
-                if remove_vba:
-                    st.warning(
-                        "VBA note: After opening the unlocked file, Excel may show a recovery message. "
-                        "Go to VBA Editor (Alt+F11) → Tools → VBAProject Properties → Protection "
-                        "and uncheck 'Lock project for viewing'."
-                    )
+                st.success("✅ File unlocked successfully!")
 
             except Exception as e:
                 st.error(f"Error while processing file: {e}")
                 st.session_state.unlocked_bytes = None
                 st.session_state.unlocked_name = None
+                st.session_state.df = None
 
-# Download button lives outside so it survives page reruns
+# Download button
 if st.session_state.unlocked_bytes is not None:
     st.download_button(
         label="⬇️ Download Unlocked File",
@@ -248,3 +244,47 @@ if st.session_state.unlocked_bytes is not None:
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         use_container_width=True,
     )
+
+# ==================== EDITABLE TABLE SECTION ====================
+st.divider()
+st.subheader("📊 Excel-like Editable Table")
+
+if st.session_state.df is not None:
+    st.info("You can edit cells below. Changes stay in the session (not automatically saved back to the Excel file).")
+
+    edited_df = st.data_editor(
+        st.session_state.df,
+        num_rows="dynamic",          # allow add/delete rows
+        use_container_width=True,
+        height=500,
+        key="excel_editor"
+    )
+
+    # Optional: Update session state with edits
+    st.session_state.df = edited_df
+
+    # Download the edited version as CSV or Excel
+    col1, col2 = st.columns(2)
+    with col1:
+        csv = edited_df.to_csv(index=False).encode("utf-8")
+        st.download_button(
+            "⬇️ Download Edited as CSV",
+            data=csv,
+            file_name="edited_data.csv",
+            mime="text/csv",
+            use_container_width=True
+        )
+    with col2:
+        # Convert edited df back to Excel bytes
+        output = BytesIO()
+        with pd.ExcelWriter(output, engine="openpyxl") as writer:
+            edited_df.to_excel(writer, index=False)
+        st.download_button(
+            "⬇️ Download Edited as Excel",
+            data=output.getvalue(),
+            file_name="edited_unlocked.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True
+        )
+else:
+    st.info("Upload and unlock an Excel file to see the editable table here.")

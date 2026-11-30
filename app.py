@@ -3,16 +3,12 @@ import zipfile
 import re
 import tempfile
 import os
+import random
+import string
 from pathlib import Path
 from io import BytesIO
 
-# ==================== CONFIG ====================
-# Demo users (replace with database later)
-USERS = {
-    "admin@example.com": "admin123",
-    "user@company.com": "password123",
-}
-
+# ==================== PAGE CONFIG ====================
 st.set_page_config(
     page_title="Excel Unlocker",
     page_icon="🔓",
@@ -20,21 +16,25 @@ st.set_page_config(
 )
 
 # ==================== HELPER FUNCTIONS ====================
+def is_valid_email(email: str) -> bool:
+    return "@" in email and "." in email.split("@")[-1]
+
+
+def generate_verification_code(length: int = 6) -> str:
+    return "".join(random.choices(string.digits, k=length))
+
+
 def remove_excel_protection(file_bytes: bytes, filename: str, remove_vba: bool = True) -> bytes:
-    """
-    Remove worksheet, workbook and (optionally) VBA protection.
-    Returns the unlocked file as bytes.
-    """
+    """Remove worksheet, workbook and (optionally) VBA protection."""
     with tempfile.TemporaryDirectory() as tmpdir:
         tmpdir = Path(tmpdir)
         input_path = tmpdir / filename
         input_path.write_bytes(file_bytes)
 
-        # Extract
         with zipfile.ZipFile(input_path, "r") as zf:
             zf.extractall(tmpdir)
 
-        # 1. Remove worksheet protection
+        # 1. Worksheet protection
         worksheets_dir = tmpdir / "xl" / "worksheets"
         if worksheets_dir.exists():
             for sheet_file in worksheets_dir.glob("*.xml"):
@@ -48,7 +48,7 @@ def remove_excel_protection(file_bytes: bytes, filename: str, remove_vba: bool =
                 )
                 sheet_file.write_text(content, encoding="utf-8")
 
-        # 2. Remove workbook protection
+        # 2. Workbook protection
         workbook_xml = tmpdir / "xl" / "workbook.xml"
         if workbook_xml.exists():
             content = workbook_xml.read_text(encoding="utf-8")
@@ -56,7 +56,7 @@ def remove_excel_protection(file_bytes: bytes, filename: str, remove_vba: bool =
             content = re.sub(r"<fileSharing[^>]*?/>", "", content, flags=re.IGNORECASE)
             workbook_xml.write_text(content, encoding="utf-8")
 
-        # 3. Remove VBA protection (simple method)
+        # 3. VBA protection (simple method)
         if remove_vba:
             vba_bin = tmpdir / "xl" / "vbaProject.bin"
             if vba_bin.exists():
@@ -64,7 +64,7 @@ def remove_excel_protection(file_bytes: bytes, filename: str, remove_vba: bool =
                 data = data.replace(b"DPB", b"DPx")
                 vba_bin.write_bytes(data)
 
-        # Re-pack into memory
+        # Re-pack
         output_buffer = BytesIO()
         with zipfile.ZipFile(output_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
             for root, dirs, files in os.walk(tmpdir):
@@ -80,121 +80,171 @@ def remove_excel_protection(file_bytes: bytes, filename: str, remove_vba: bool =
 
 
 # ==================== SESSION STATE ====================
-if "logged_in" not in st.session_state:
-    st.session_state.logged_in = False
-if "user_email" not in st.session_state:
-    st.session_state.user_email = None
-if "unlocked_bytes" not in st.session_state:
-    st.session_state.unlocked_bytes = None
-if "unlocked_name" not in st.session_state:
-    st.session_state.unlocked_name = None
+defaults = {
+    "logged_in": False,
+    "user_email": None,
+    "code_sent": False,
+    "verification_code": None,
+    "pending_email": None,
+    "unlocked_bytes": None,
+    "unlocked_name": None,
+}
+for key, value in defaults.items():
+    if key not in st.session_state:
+        st.session_state[key] = value
 
 
-# ==================== LOGIN PAGE ====================
-def show_login():
-    st.title("🔓 Excel Unlocker")
-    st.subheader("Please log in to continue")
+# ======================
+# Sidebar - Login + Support
+# ======================
+st.sidebar.header("🔐 Login with Email")
 
-    with st.form("login_form"):
-        email = st.text_input("Email", placeholder="you@example.com")
-        password = st.text_input("Password", type="password")
-        submit = st.form_submit_button("Login", use_container_width=True, type="primary")
+if not st.session_state.logged_in:
+    if not st.session_state.code_sent:
+        with st.sidebar.form("email_form"):
+            email = st.text_input("Email address", placeholder="you@example.com")
+            send_btn = st.form_submit_button(
+                "Send Verification Code", use_container_width=True, type="primary"
+            )
+            if send_btn:
+                email = email.strip().lower()
+                if not email:
+                    st.sidebar.error("Please enter your email.")
+                elif not is_valid_email(email):
+                    st.sidebar.error("Please enter a valid email address.")
+                else:
+                    code = generate_verification_code()
+                    st.session_state.verification_code = code
+                    st.session_state.pending_email = email
+                    st.session_state.code_sent = True
+                    st.rerun()
+    else:
+        st.sidebar.info(f"Code sent to:\n**{st.session_state.pending_email}**")
+        st.sidebar.warning(f"🧪 Demo Code: **{st.session_state.verification_code}**")
 
-        if submit:
-            email = email.strip().lower()
-            if not email or not password:
-                st.error("Please enter both email and password.")
-            elif email in USERS and USERS[email] == password:
-                st.session_state.logged_in = True
-                st.session_state.user_email = email
-                st.success("Login successful!")
+        with st.sidebar.form("verify_form"):
+            user_code = st.text_input("Enter 6-digit verification code", max_chars=6)
+            col1, col2 = st.columns(2)
+            with col1:
+                verify_btn = st.form_submit_button(
+                    "Verify & Login", use_container_width=True, type="primary"
+                )
+            with col2:
+                back_btn = st.form_submit_button("← Back", use_container_width=True)
+
+            if back_btn:
+                st.session_state.code_sent = False
+                st.session_state.verification_code = None
+                st.session_state.pending_email = None
                 st.rerun()
-            else:
-                st.error("Invalid email or password")
 
-    st.caption("Demo accounts:  admin@example.com / admin123   |   user@company.com / password123")
+            if verify_btn:
+                if user_code.strip() == st.session_state.verification_code:
+                    st.session_state.logged_in = True
+                    st.session_state.user_email = st.session_state.pending_email
+                    st.session_state.code_sent = False
+                    st.session_state.verification_code = None
+                    st.session_state.pending_email = None
+                    st.success("Login successful!")
+                    st.rerun()
+                else:
+                    st.sidebar.error("Incorrect verification code. Please try again.")
+else:
+    st.sidebar.success(f"Logged in as:\n**{st.session_state.user_email}**")
+    if st.sidebar.button("Logout", use_container_width=True):
+        st.session_state.logged_in = False
+        st.session_state.user_email = None
+        st.session_state.unlocked_bytes = None
+        st.session_state.unlocked_name = None
+        st.session_state.code_sent = False
+        st.session_state.verification_code = None
+        st.session_state.pending_email = None
+        st.rerun()
+
+# Support the Writer
+st.sidebar.markdown("---")
+st.sidebar.subheader("💖 Support the Writer")
+st.sidebar.markdown("If this tool helped you, consider buying me a coffee!")
+st.sidebar.markdown(
+    '''
+    <a href="https://www.buymeacoffee.com/itmasterngw" target="_blank">
+        <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png"
+             alt="Buy Me A Coffee"
+             style="height: 60px !important; width: 217px !important;">
+    </a>
+    ''',
+    unsafe_allow_html=True
+)
 
 
-# ==================== MAIN APP ====================
-def show_main_app():
-    st.title("🔓 Excel Protection Remover")
-    
-    col1, col2 = st.columns([5, 1])
-    with col1:
-        st.write(f"Logged in as: **{st.session_state.user_email}**")
-    with col2:
-        if st.button("Logout", use_container_width=True):
-            st.session_state.logged_in = False
-            st.session_state.user_email = None
-            st.session_state.unlocked_bytes = None
-            st.session_state.unlocked_name = None
-            st.rerun()
+# ======================
+# Main App
+# ======================
+if not st.session_state.logged_in:
+    st.title("🔓 Excel Unlocker")
+    st.info("👈 Please login with your email in the sidebar to continue.")
+    st.stop()
 
-    st.divider()
+st.title("🔓 Excel Unlocker")
+st.markdown(f"Welcome, **{st.session_state.user_email}**!")
 
-    st.markdown("""
-    **What this tool removes:**
-    - Worksheet protection (edit lock)
-    - Workbook structure protection
-    - VBA project password (optional)
-    
-    **Note:** It does **not** remove the password required to *open* the file.
-    """)
+st.divider()
 
-    uploaded_file = st.file_uploader(
-        "Upload Excel file (.xlsx or .xlsm)",
-        type=["xlsx", "xlsm"],
-        accept_multiple_files=False,
-    )
+st.markdown("""
+**What this tool removes:**
+- Worksheet protection (edit lock)
+- Workbook structure protection
+- VBA project password (optional)
 
-    remove_vba = st.checkbox("Also remove VBA project password", value=True)
+**Note:** It does **not** remove the password required to *open* the file.
+""")
 
-    if uploaded_file is not None:
-        st.info(f"Selected file: `{uploaded_file.name}` ({uploaded_file.size / 1024:.1f} KB)")
+uploaded_file = st.file_uploader(
+    "Upload Excel file (.xlsx or .xlsm)",
+    type=["xlsx", "xlsm"],
+    accept_multiple_files=False,
+)
 
-        if st.button("🚀 Unlock File", type="primary", use_container_width=True):
-            with st.spinner("Processing... please wait"):
-                try:
-                    unlocked_bytes = remove_excel_protection(
-                        file_bytes=uploaded_file.getvalue(),
-                        filename=uploaded_file.name,
-                        remove_vba=remove_vba,
+remove_vba = st.checkbox("Also remove VBA project password", value=True)
+
+if uploaded_file is not None:
+    st.info(f"Selected file: `{uploaded_file.name}` ({uploaded_file.size / 1024:.1f} KB)")
+
+    if st.button("🚀 Unlock File", type="primary", use_container_width=True):
+        with st.spinner("Processing... please wait"):
+            try:
+                unlocked_bytes = remove_excel_protection(
+                    file_bytes=uploaded_file.getvalue(),
+                    filename=uploaded_file.name,
+                    remove_vba=remove_vba,
+                )
+
+                original_name = Path(uploaded_file.name)
+                unlocked_name = f"{original_name.stem}_unlocked{original_name.suffix}"
+
+                st.session_state.unlocked_bytes = unlocked_bytes
+                st.session_state.unlocked_name = unlocked_name
+
+                st.success("✅ File unlocked successfully!")
+
+                if remove_vba:
+                    st.warning(
+                        "VBA note: After opening the unlocked file, Excel may show a recovery message. "
+                        "Go to VBA Editor (Alt+F11) → Tools → VBAProject Properties → Protection "
+                        "and uncheck 'Lock project for viewing'."
                     )
 
-                    original_name = Path(uploaded_file.name)
-                    unlocked_name = f"{original_name.stem}_unlocked{original_name.suffix}"
+            except Exception as e:
+                st.error(f"Error while processing file: {e}")
+                st.session_state.unlocked_bytes = None
+                st.session_state.unlocked_name = None
 
-                    # Save in session state so download button survives reruns
-                    st.session_state.unlocked_bytes = unlocked_bytes
-                    st.session_state.unlocked_name = unlocked_name
-
-                    st.success("✅ File unlocked successfully!")
-
-                    if remove_vba:
-                        st.warning(
-                            "VBA note: After opening the unlocked file, Excel may show a recovery message. "
-                            "Go to VBA Editor (Alt+F11) → Tools → VBAProject Properties → Protection "
-                            "and uncheck 'Lock project for viewing'."
-                        )
-
-                except Exception as e:
-                    st.error(f"Error while processing file: {e}")
-                    st.session_state.unlocked_bytes = None
-                    st.session_state.unlocked_name = None
-
-    # Download button is OUTSIDE the unlock button so it doesn't disappear
-    if st.session_state.unlocked_bytes is not None:
-        st.download_button(
-            label="⬇️ Download Unlocked File",
-            data=st.session_state.unlocked_bytes,
-            file_name=st.session_state.unlocked_name,
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
-        )
-
-
-# ==================== ROUTING ====================
-if not st.session_state.logged_in:
-    show_login()
-else:
-    show_main_app()
+# Download button lives outside so it survives page reruns
+if st.session_state.unlocked_bytes is not None:
+    st.download_button(
+        label="⬇️ Download Unlocked File",
+        data=st.session_state.unlocked_bytes,
+        file_name=st.session_state.unlocked_name,
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+    )

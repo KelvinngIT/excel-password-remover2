@@ -57,7 +57,7 @@ def remove_excel_protection(file_bytes: bytes, filename: str, remove_vba: bool =
             content = re.sub(r"<fileSharing[^>]*?/>", "", content, flags=re.IGNORECASE)
             workbook_xml.write_text(content, encoding="utf-8")
 
-        # 3. VBA protection
+        # 3. VBA protection (simple method)
         if remove_vba:
             vba_bin = tmpdir / "xl" / "vbaProject.bin"
             if vba_bin.exists():
@@ -91,7 +91,6 @@ defaults = {
     "unlocked_name": None,
     "df": None,
 }
-
 for key, value in defaults.items():
     if key not in st.session_state:
         st.session_state[key] = value
@@ -155,13 +154,20 @@ if not st.session_state.logged_in:
 else:
     st.sidebar.success(f"Logged in as:\n**{st.session_state.user_email}**")
     if st.sidebar.button("Logout", use_container_width=True):
-        for key in defaults:
-            st.session_state[key] = defaults[key]
+        st.session_state.logged_in = False
+        st.session_state.user_email = None
+        st.session_state.unlocked_bytes = None
+        st.session_state.unlocked_name = None
+        st.session_state.df = None
+        st.session_state.code_sent = False
+        st.session_state.verification_code = None
+        st.session_state.pending_email = None
         st.rerun()
 
 # Support the Writer
 st.sidebar.markdown("---")
 st.sidebar.subheader("💖 Support the Writer")
+st.sidebar.markdown("If this tool helped you, consider buying me a coffee!")
 st.sidebar.markdown(
     '''
     <a href="https://www.buymeacoffee.com/itmasterngw" target="_blank">
@@ -182,19 +188,20 @@ if not st.session_state.logged_in:
     st.info("👈 Please login with your email in the sidebar to continue.")
     st.stop()
 
-st.title("🔓 Excel Unlocker + Editable Table")
+st.title("🔓 Excel Unlocker + Editor")
 st.markdown(f"Welcome, **{st.session_state.user_email}**!")
 
 st.divider()
 
 st.markdown("""
-**What this tool does:**
-- Removes worksheet / workbook protection
-- Optionally removes VBA project password
-- Lets you view and edit the unlocked data in an Excel-like table
+**What this tool removes:**
+- Worksheet protection (edit lock)
+- Workbook structure protection
+- VBA project password (optional)
+
+**Note:** It does **not** remove the password required to *open* the file.
 """)
 
-# 1. File uploader (must come first)
 uploaded_file = st.file_uploader(
     "Upload Excel file (.xlsx or .xlsm)",
     type=["xlsx", "xlsm"],
@@ -203,12 +210,11 @@ uploaded_file = st.file_uploader(
 
 remove_vba = st.checkbox("Also remove VBA project password", value=True)
 
-# 2. Unlock button
 if uploaded_file is not None:
     st.info(f"Selected file: `{uploaded_file.name}` ({uploaded_file.size / 1024:.1f} KB)")
 
     if st.button("🚀 Unlock File", type="primary", use_container_width=True):
-        with st.spinner("Unlocking and loading data..."):
+        with st.spinner("Processing... please wait"):
             try:
                 unlocked_bytes = remove_excel_protection(
                     file_bytes=uploaded_file.getvalue(),
@@ -222,23 +228,30 @@ if uploaded_file is not None:
                 st.session_state.unlocked_bytes = unlocked_bytes
                 st.session_state.unlocked_name = unlocked_name
 
-                # Load into DataFrame
+                # === Load into editable table ===
                 try:
                     df = pd.read_excel(BytesIO(unlocked_bytes), engine="openpyxl")
                     st.session_state.df = df
-                    st.success(f"✅ File unlocked and loaded successfully! Shape: {df.shape}")
+                    st.success("✅ File unlocked successfully and loaded into table!")
                 except Exception as e:
                     st.session_state.df = None
-                    st.error(f"❌ Failed to load Excel into table: {e}")
-                    st.info("Make sure you have installed: `pip install openpyxl`")
+                    st.success("✅ File unlocked successfully!")
+                    st.warning(f"Could not load data into table: {e}")
+
+                if remove_vba:
+                    st.warning(
+                        "VBA note: After opening the unlocked file, Excel may show a recovery message. "
+                        "Go to VBA Editor (Alt+F11) → Tools → VBAProject Properties → Protection "
+                        "and uncheck 'Lock project for viewing'."
+                    )
 
             except Exception as e:
-                st.error(f"Error while unlocking file: {e}")
+                st.error(f"Error while processing file: {e}")
                 st.session_state.unlocked_bytes = None
                 st.session_state.unlocked_name = None
                 st.session_state.df = None
 
-# Download unlocked file
+# Download button lives outside so it survives page reruns
 if st.session_state.unlocked_bytes is not None:
     st.download_button(
         label="⬇️ Download Unlocked File",
@@ -248,7 +261,7 @@ if st.session_state.unlocked_bytes is not None:
         use_container_width=True,
     )
 
-# ==================== EDITABLE TABLE ====================
+# ==================== EDITABLE TABLE SECTION ====================
 st.divider()
 st.subheader("📊 Excel-like Editable Table")
 
@@ -263,14 +276,14 @@ if st.session_state.df is not None:
         key="excel_editor"
     )
 
-    # Keep the edited version
+    # Keep edited data
     st.session_state.df = edited_df
 
     col1, col2 = st.columns(2)
     with col1:
         csv = edited_df.to_csv(index=False).encode("utf-8")
         st.download_button(
-            "⬇️ Download as CSV",
+            "⬇️ Download Edited as CSV",
             data=csv,
             file_name="edited_data.csv",
             mime="text/csv",
@@ -281,7 +294,7 @@ if st.session_state.df is not None:
         with pd.ExcelWriter(output, engine="openpyxl") as writer:
             edited_df.to_excel(writer, index=False)
         st.download_button(
-            "⬇️ Download as Excel",
+            "⬇️ Download Edited as Excel",
             data=output.getvalue(),
             file_name="edited_unlocked.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

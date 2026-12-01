@@ -81,7 +81,6 @@ def remove_excel_protection(file_bytes: bytes, filename: str, remove_vba: bool =
 
 
 def highlight_diff(val, other):
-    """Highlight cells that are different"""
     if pd.isna(val) and pd.isna(other):
         return ""
     if str(val) != str(other):
@@ -90,7 +89,6 @@ def highlight_diff(val, other):
 
 
 def compare_dataframes(df1: pd.DataFrame, df2: pd.DataFrame):
-    """Compare two dataframes and return styled versions + summary"""
     all_cols = list(dict.fromkeys(list(df1.columns) + list(df2.columns)))
     df1 = df1.reindex(columns=all_cols)
     df2 = df2.reindex(columns=all_cols)
@@ -130,7 +128,7 @@ def compare_dataframes(df1: pd.DataFrame, df2: pd.DataFrame):
 
 
 def diagnose_excel_file(file_bytes: bytes, filename: str) -> dict:
-    """Return detailed information about an Excel file"""
+    """Return detailed information about an Excel file + inspect workbook.xml"""
     result = {
         "filename": filename,
         "size_kb": round(len(file_bytes) / 1024, 1),
@@ -139,18 +137,33 @@ def diagnose_excel_file(file_bytes: bytes, filename: str) -> dict:
         "error": None,
         "engine_used": None,
         "zip_files_sample": [],
+        "workbook_xml_preview": None,
+        "workbook_xml_sheets_section": None,
     }
 
-    # 1. Check if it's a valid ZIP (xlsx is a zip)
     try:
         with zipfile.ZipFile(BytesIO(file_bytes)) as zf:
             result["is_zip"] = True
-            result["zip_files_sample"] = zf.namelist()[:20]
+            result["zip_files_sample"] = zf.namelist()[:25]
+
+            # Try to read workbook.xml
+            if "xl/workbook.xml" in zf.namelist():
+                workbook_content = zf.read("xl/workbook.xml").decode("utf-8", errors="ignore")
+                result["workbook_xml_preview"] = workbook_content[:2000]
+
+                # Extract the <sheets> section
+                sheets_match = re.search(r"<sheets[^>]*>.*?</sheets>", workbook_content, re.DOTALL | re.IGNORECASE)
+                if sheets_match:
+                    result["workbook_xml_sheets_section"] = sheets_match.group(0)
+                else:
+                    result["workbook_xml_sheets_section"] = "❌ No <sheets> section found in workbook.xml"
+            else:
+                result["workbook_xml_preview"] = "❌ xl/workbook.xml not found in the file"
     except Exception as e:
-        result["error"] = f"Not a valid ZIP/XLSX file: {e}"
+        result["error"] = f"ZIP error: {e}"
         return result
 
-    # 2. Try openpyxl
+    # Try openpyxl
     try:
         from openpyxl import load_workbook
         wb = load_workbook(BytesIO(file_bytes), read_only=True, data_only=True)
@@ -161,7 +174,7 @@ def diagnose_excel_file(file_bytes: bytes, filename: str) -> dict:
     except Exception as e:
         result["openpyxl_error"] = str(e)
 
-    # 3. Try pandas ExcelFile
+    # Try pandas
     try:
         xl = pd.ExcelFile(BytesIO(file_bytes), engine="openpyxl")
         result["sheet_names"] = xl.sheet_names
@@ -170,7 +183,6 @@ def diagnose_excel_file(file_bytes: bytes, filename: str) -> dict:
     except Exception as e:
         result["pandas_error"] = str(e)
 
-    # 4. Last attempt - try without engine
     try:
         xl = pd.ExcelFile(BytesIO(file_bytes))
         result["sheet_names"] = xl.sheet_names
@@ -183,10 +195,6 @@ def diagnose_excel_file(file_bytes: bytes, filename: str) -> dict:
 
 
 def combine_excel_files(files, add_source_column: bool = True, sheet_name: str | int = 0):
-    """
-    Combine multiple uploaded Excel/CSV files into one DataFrame.
-    Includes strong diagnostics.
-    """
     dfs = []
     failed_files = []
 
@@ -196,7 +204,6 @@ def combine_excel_files(files, add_source_column: bool = True, sheet_name: str |
             f.seek(0)
             data = f.getvalue()
 
-            # ---------- CSV ----------
             if name.lower().endswith(".csv"):
                 df = pd.read_csv(BytesIO(data))
                 if add_source_column:
@@ -204,24 +211,15 @@ def combine_excel_files(files, add_source_column: bool = True, sheet_name: str |
                 dfs.append(df)
                 continue
 
-            # ---------- Excel ----------
-            # First run diagnosis
+            # Diagnosis first
             diag = diagnose_excel_file(data, name)
 
-            if diag.get("error") and not diag.get("sheet_names"):
+            if not diag.get("sheet_names"):
                 raise ValueError(
-                    f"Could not read file.\n\n"
+                    f"File contains **0 worksheets** according to openpyxl.\n\n"
                     f"Size: {diag['size_kb']} KB\n"
                     f"Is ZIP: {diag['is_zip']}\n"
-                    f"Error: {diag.get('error') or diag.get('openpyxl_error') or diag.get('pandas_error')}"
-                )
-
-            if not diag["sheet_names"]:
-                raise ValueError(
-                    f"File contains **0 worksheets**.\n\n"
-                    f"Size: {diag['size_kb']} KB\n"
-                    f"Is valid ZIP: {diag['is_zip']}\n"
-                    f"This usually means the file is corrupted or not a real Excel file."
+                    f"Sheets section: {diag.get('workbook_xml_sheets_section', 'N/A')}"
                 )
 
             # Choose sheet
@@ -229,14 +227,13 @@ def combine_excel_files(files, add_source_column: bool = True, sheet_name: str |
             if isinstance(sheet_name, int):
                 if sheet_name >= len(diag["sheet_names"]):
                     target_sheet = diag["sheet_names"][0]
-                    st.info(f"ℹ️ `{name}`: requested sheet index {sheet_name} not found → using **{target_sheet}**")
+                    st.info(f"ℹ️ `{name}`: using sheet **{target_sheet}**")
                 else:
                     target_sheet = diag["sheet_names"][sheet_name]
             elif sheet_name not in diag["sheet_names"]:
                 target_sheet = diag["sheet_names"][0]
-                st.info(f"ℹ️ `{name}`: sheet '{sheet_name}' not found → using **{target_sheet}**")
+                st.info(f"ℹ️ `{name}`: using sheet **{target_sheet}**")
 
-            # Read the data
             df = pd.read_excel(BytesIO(data), engine="openpyxl", sheet_name=target_sheet)
 
             if add_source_column:
@@ -248,26 +245,16 @@ def combine_excel_files(files, add_source_column: bool = True, sheet_name: str |
             failed_files.append((name, str(e)))
             st.warning(f"⚠️ Could not read `{name}`")
 
-    # Show detailed errors + diagnosis
     if failed_files:
         with st.expander("🔍 Details of failed files", expanded=True):
             for name, err in failed_files:
                 st.markdown(f"### {name}")
                 st.code(err, language="text")
 
-                st.markdown("**Possible causes & solutions:**")
-                st.markdown("""
-- File is corrupted → open it in Excel and do **File → Save As** a new file
-- File is actually an old `.xls` format renamed to `.xlsx` → rename it to `.xls` and try again
-- File only contains charts / images / no data sheets
-- File was created by a non-standard program
-                """)
-
     if not dfs:
         return None
 
-    combined = pd.concat(dfs, ignore_index=True, sort=False)
-    return combined
+    return pd.concat(dfs, ignore_index=True, sort=False)
 
 
 # ==================== SESSION STATE ====================
@@ -528,7 +515,7 @@ with tab2:
                     else:
                         st.warning(f"Found **{summary['total_differences']}** different cells.")
 
-                    st.markdown("### 🔍 Side-by-Side Comparison (Differences highlighted in red)")
+                    st.markdown("### 🔍 Side-by-Side Comparison")
                     c1, c2 = st.columns(2)
 
                     with c1:
@@ -572,8 +559,8 @@ with tab2:
 with tab3:
     st.subheader("📎 Combine Multiple Excel / CSV Files")
     st.markdown("""
-    Upload **two or more** Excel (`.xlsx` / `.xls`) or CSV files.  
-    They will be stacked vertically (rows combined). Different column sets are automatically aligned.
+    Upload multiple Excel (`.xlsx` / `.xls`) or CSV files.  
+    They will be stacked vertically. Different column sets are automatically aligned.
     """)
 
     uploaded_files = st.file_uploader(
@@ -585,16 +572,11 @@ with tab3:
 
     col_opt1, col_opt2 = st.columns(2)
     with col_opt1:
-        add_source = st.checkbox("Add 'Source_File' column", value=True,
-                                 help="Adds a column showing which original file each row came from")
+        add_source = st.checkbox("Add 'Source_File' column", value=True)
     with col_opt2:
-        sheet_choice = st.text_input(
-            "Sheet name / index (Excel only)",
-            value="0",
-            help="Leave as 0 for the first sheet, or type an exact sheet name"
-        )
+        sheet_choice = st.text_input("Sheet name / index", value="0")
 
-    if uploaded_files and len(uploaded_files) >= 1:
+    if uploaded_files:
         st.info(f"📂 {len(uploaded_files)} file(s) selected")
 
         if st.button("🔗 Combine Files", type="primary", use_container_width=True):
@@ -612,15 +594,12 @@ with tab3:
                     )
 
                     if combined is None or combined.empty:
-                        st.error("No data could be combined. All files failed to load.")
+                        st.error("No data could be combined.")
                     else:
                         st.session_state.combined_df = combined
-                        st.success(
-                            f"✅ Combined successfully!  \n"
-                            f"**{combined.shape[0]} rows × {combined.shape[1]} columns**"
-                        )
+                        st.success(f"✅ Combined successfully! **{combined.shape[0]} rows × {combined.shape[1]} columns**")
                 except Exception as e:
-                    st.error(f"Error while combining: {e}")
+                    st.error(f"Error: {e}")
                     st.session_state.combined_df = None
 
     if st.session_state.combined_df is not None:
@@ -630,13 +609,7 @@ with tab3:
         c1, c2 = st.columns(2)
         with c1:
             csv_data = st.session_state.combined_df.to_csv(index=False).encode("utf-8")
-            st.download_button(
-                "⬇️ Download as CSV",
-                data=csv_data,
-                file_name="combined_data.csv",
-                mime="text/csv",
-                use_container_width=True
-            )
+            st.download_button("⬇️ Download as CSV", data=csv_data, file_name="combined_data.csv", mime="text/csv", use_container_width=True)
         with c2:
             excel_buffer = BytesIO()
             with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
@@ -648,26 +621,27 @@ with tab3:
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True
             )
-    else:
-        if not uploaded_files:
-            st.info("Upload at least one file to start combining.")
 
-    # ---------- Quick File Tester ----------
+    # ---------- Diagnostic Tool ----------
     st.markdown("---")
-    st.subheader("🩺 Test a single file (recommended when having problems)")
+    st.subheader("🩺 Test a single file (recommended)")
     test_file = st.file_uploader("Upload one problematic file to diagnose", type=["xlsx", "xls"], key="test_file")
 
     if test_file:
         with st.spinner("Diagnosing..."):
             diag = diagnose_excel_file(test_file.getvalue(), test_file.name)
 
-            st.write("**Diagnosis result:**")
+            st.write("**Full Diagnosis:**")
             st.json(diag)
 
             if diag.get("sheet_names"):
                 st.success(f"✅ Sheets found: `{diag['sheet_names']}`")
             else:
-                st.error("❌ No worksheets found. The file is likely corrupted or not a real Excel file.")
+                st.error("❌ openpyxl found 0 worksheets")
+
+            if diag.get("workbook_xml_sheets_section"):
+                st.markdown("### `<sheets>` section from workbook.xml")
+                st.code(diag["workbook_xml_sheets_section"], language="xml")
 
 
 # =========================================================
@@ -677,29 +651,21 @@ with tab4:
     st.markdown("""
     ### About this tool
 
-    This app combines four powerful features:
+    This app has four main features:
 
     1. **🔓 Unlock Excel** – Remove worksheet / workbook / VBA protection
-    2. **📊 Editable Table** – View and edit unlocked data like Excel
-    3. **🔍 Compare Tables** – Upload two files and highlight all differences
-    4. **📎 Combine Excels** – Merge multiple Excel/CSV files into one
+    2. **📊 Editable Table** – Edit data like Excel
+    3. **🔍 Compare Tables** – Highlight differences between two files
+    4. **📎 Combine Excels** – Merge multiple files into one
 
     ---
 
-    **How combining works:**
-    - Files are stacked vertically (row-wise)
-    - Columns are automatically aligned
-    - Optional `Source_File` column tracks origin of each row
-    - Strong diagnostics for problematic files
+    **About the "0 worksheets" problem:**
 
-    ---
+    Even if `Sheet1.xml` exists inside the file, openpyxl may still report 0 sheets  
+    if the `workbook.xml` is missing or has a broken `<sheets>` section.
 
-    **Important:**  
-    If you see **"0 worksheets found"**, the file is almost always:
-    - Corrupted, or
-    - Not a real `.xlsx` file (sometimes old `.xls` renamed)
-
-    Use the **🩺 Test a single file** tool in the Combine tab to get detailed information.
+    Use the **🩺 Test a single file** tool to inspect the internal structure.
 
     ---
 

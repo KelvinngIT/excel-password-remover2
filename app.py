@@ -137,7 +137,7 @@ def compare_dataframes(df1: pd.DataFrame, df2: pd.DataFrame):
 def combine_excel_files(files, add_source_column: bool = True, sheet_name: str | int = 0):
     """
     Combine multiple uploaded Excel/CSV files into one DataFrame.
-    More robust reading + better error messages.
+    Better detection of encrypted / empty / corrupted files.
     """
     dfs = []
     failed_files = []
@@ -145,35 +145,61 @@ def combine_excel_files(files, add_source_column: bool = True, sheet_name: str |
     for f in files:
         name = f.name
         try:
-            # Reset file pointer just in case
             f.seek(0)
             data = f.getvalue()
 
+            # ---------- CSV ----------
             if name.lower().endswith(".csv"):
                 df = pd.read_csv(BytesIO(data))
+            
+            # ---------- Excel ----------
             else:
-                # Try openpyxl first (xlsx / xlsm)
+                # Quick check: is the file encrypted?
+                is_encrypted = False
+                try:
+                    from openpyxl import load_workbook
+                    load_workbook(BytesIO(data), read_only=True)
+                except Exception as e:
+                    error_msg = str(e).lower()
+                    if "password" in error_msg or "encrypted" in error_msg or "file is not a zip file" in error_msg:
+                        is_encrypted = True
+
+                if is_encrypted:
+                    raise ValueError(
+                        "This file is password-protected (encrypted).\n"
+                        "→ You must open it with the correct password in Excel first,\n"
+                        "  then Save As a new unprotected file, and upload that version."
+                    )
+
+                # Try normal reading
                 try:
                     df = pd.read_excel(BytesIO(data), engine="openpyxl", sheet_name=sheet_name)
                 except Exception as e1:
-                    # Fallback: try without specifying engine (pandas will choose)
+                    # Fallback 1: let pandas choose engine
                     try:
                         f.seek(0)
                         df = pd.read_excel(f, sheet_name=sheet_name)
                     except Exception as e2:
-                        # Last attempt: force first available sheet
+                        # Fallback 2: list available sheets
                         try:
                             xl = pd.ExcelFile(BytesIO(data), engine="openpyxl")
                             if not xl.sheet_names:
-                                raise ValueError("File contains 0 worksheets")
+                                raise ValueError(
+                                    "File contains 0 worksheets.\n"
+                                    "Possible reasons:\n"
+                                    "• File is password-protected for opening\n"
+                                    "• File is corrupted or empty\n"
+                                    "• File is not a real .xlsx (maybe renamed)"
+                                )
                             first_sheet = xl.sheet_names[0]
                             df = pd.read_excel(BytesIO(data), engine="openpyxl", sheet_name=first_sheet)
-                            st.info(f"ℹ️ `{name}`: used first available sheet → **{first_sheet}**")
+                            st.info(f"ℹ️ `{name}` → used first available sheet: **{first_sheet}**")
                         except Exception as e3:
                             raise ValueError(
-                                f"openpyxl failed: {e1}\n"
-                                f"pandas default failed: {e2}\n"
-                                f"fallback also failed: {e3}"
+                                f"Could not read the file.\n\n"
+                                f"openpyxl: {e1}\n"
+                                f"pandas: {e2}\n"
+                                f"fallback: {e3}"
                             )
 
             if add_source_column:
@@ -183,13 +209,22 @@ def combine_excel_files(files, add_source_column: bool = True, sheet_name: str |
 
         except Exception as e:
             failed_files.append((name, str(e)))
-            st.warning(f"⚠️ Could not read `{name}`:\n```\n{e}\n```")
+            st.warning(f"⚠️ Could not read `{name}`")
 
+    # Show detailed errors
     if failed_files:
         with st.expander("🔍 Details of failed files", expanded=True):
             for name, err in failed_files:
                 st.markdown(f"**{name}**")
-                st.code(err)
+                st.code(err, language="text")
+
+            st.info(
+                "**Common fix for '0 worksheets' / encrypted files:**\n\n"
+                "1. Open the file in Excel with the correct password\n"
+                "2. Click **File → Save As**\n"
+                "3. Save it as a new `.xlsx` file (**without** password)\n"
+                "4. Upload the new unprotected file here"
+            )
 
     if not dfs:
         return None
@@ -406,7 +441,7 @@ with tab1:
                 "⬇️ Download Edited as Excel",
                 data=output.getvalue(),
                 file_name="edited_unlocked.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.heet",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True
             )
     else:
@@ -614,7 +649,13 @@ with tab4:
     - Files are stacked vertically (row-wise)
     - Columns are automatically aligned (outer join)
     - Optional `Source_File` column tracks origin of each row
-    - Better error handling for problematic files
+    - Detects password-protected (encrypted) files and gives clear instructions
+
+    ---
+
+    **Important Note about "0 worksheets" error:**
+    This almost always means the file is **password-protected for opening**.  
+    You must open it in Excel with the correct password → Save As a new unprotected file → then upload the new file.
 
     ---
 

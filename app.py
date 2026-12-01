@@ -640,7 +640,6 @@ with tab3:
                 st.markdown("### `<sheets>` section from workbook.xml")
                 st.code(diag["workbook_xml_sheets_section"], language="xml")
 
-
 # =========================================================
 # TAB 4: About
 # =========================================================
@@ -650,13 +649,22 @@ with tab4:
 
     This app has four main features:
 
-    1. **🔓 Unlock Excel** – Remove worksheet / workbook / VBA protection
-    2. **📊 Editable Table** – Edit data like Excel
-    3. **🔍 Compare Tables** – Highlight differences between two files
+    1. **🔓 Unlock Excel** – Remove worksheet / workbook / VBA protection  
+    2. **📊 Editable Table** – Edit data like Excel  
+    3. **🔍 Compare Tables** – Highlight differences between two files  
     4. **📎 Combine Excels** – Merge multiple files into one (with force-read for broken files)
 
     ---
 
-    **Recommended:**
-    ```bash
-    pip install python-calamine
+    **Recommended extra package:**
+    """)
+    
+    st.code("pip install python-calamine", language="bash")
+    
+    st.markdown("""
+    This engine is much more tolerant with non-standard / broken Excel files.
+
+    ---
+
+    Made with ❤️ using Streamlit + pandas + openpyxl
+    """)

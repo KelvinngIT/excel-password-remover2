@@ -137,40 +137,63 @@ def compare_dataframes(df1: pd.DataFrame, df2: pd.DataFrame):
 def combine_excel_files(files, add_source_column: bool = True, sheet_name: str | int = 0):
     """
     Combine multiple uploaded Excel/CSV files into one DataFrame.
-    
-    Parameters
-    ----------
-    files : list of UploadedFile
-    add_source_column : bool
-        Whether to add a column indicating the original filename
-    sheet_name : str or int
-        Which sheet to read from Excel files (default first sheet)
-    
-    Returns
-    -------
-    pd.DataFrame
-        Combined dataframe
+    More robust reading + better error messages.
     """
     dfs = []
+    failed_files = []
+
     for f in files:
         name = f.name
         try:
+            # Reset file pointer just in case
+            f.seek(0)
+            data = f.getvalue()
+
             if name.lower().endswith(".csv"):
-                df = pd.read_csv(f)
+                df = pd.read_csv(BytesIO(data))
             else:
-                df = pd.read_excel(f, engine="openpyxl", sheet_name=sheet_name)
-            
+                # Try openpyxl first (xlsx / xlsm)
+                try:
+                    df = pd.read_excel(BytesIO(data), engine="openpyxl", sheet_name=sheet_name)
+                except Exception as e1:
+                    # Fallback: try without specifying engine (pandas will choose)
+                    try:
+                        f.seek(0)
+                        df = pd.read_excel(f, sheet_name=sheet_name)
+                    except Exception as e2:
+                        # Last attempt: force first available sheet
+                        try:
+                            xl = pd.ExcelFile(BytesIO(data), engine="openpyxl")
+                            if not xl.sheet_names:
+                                raise ValueError("File contains 0 worksheets")
+                            first_sheet = xl.sheet_names[0]
+                            df = pd.read_excel(BytesIO(data), engine="openpyxl", sheet_name=first_sheet)
+                            st.info(f"ℹ️ `{name}`: used first available sheet → **{first_sheet}**")
+                        except Exception as e3:
+                            raise ValueError(
+                                f"openpyxl failed: {e1}\n"
+                                f"pandas default failed: {e2}\n"
+                                f"fallback also failed: {e3}"
+                            )
+
             if add_source_column:
                 df.insert(0, "Source_File", name)
-            
+
             dfs.append(df)
+
         except Exception as e:
-            st.warning(f"⚠️ Could not read `{name}`: {e}")
-    
+            failed_files.append((name, str(e)))
+            st.warning(f"⚠️ Could not read `{name}`:\n```\n{e}\n```")
+
+    if failed_files:
+        with st.expander("🔍 Details of failed files", expanded=True):
+            for name, err in failed_files:
+                st.markdown(f"**{name}**")
+                st.code(err)
+
     if not dfs:
         return None
-    
-    # Outer join on columns so different schemas are still combined
+
     combined = pd.concat(dfs, ignore_index=True, sort=False)
     return combined
 
@@ -383,7 +406,7 @@ with tab1:
                 "⬇️ Download Edited as Excel",
                 data=output.getvalue(),
                 file_name="edited_unlocked.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.heet",
                 use_container_width=True
             )
     else:
@@ -524,7 +547,7 @@ with tab3:
                     )
 
                     if combined is None or combined.empty:
-                        st.error("No data could be combined.")
+                        st.error("No data could be combined. All files failed to load.")
                     else:
                         st.session_state.combined_df = combined
                         st.success(
@@ -591,6 +614,7 @@ with tab4:
     - Files are stacked vertically (row-wise)
     - Columns are automatically aligned (outer join)
     - Optional `Source_File` column tracks origin of each row
+    - Better error handling for problematic files
 
     ---
 

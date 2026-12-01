@@ -91,25 +91,20 @@ def highlight_diff(val, other):
 
 def compare_dataframes(df1: pd.DataFrame, df2: pd.DataFrame):
     """Compare two dataframes and return styled versions + summary"""
-    # Align columns
     all_cols = list(dict.fromkeys(list(df1.columns) + list(df2.columns)))
     df1 = df1.reindex(columns=all_cols)
     df2 = df2.reindex(columns=all_cols)
 
-    # Align rows (pad shorter one)
     max_len = max(len(df1), len(df2))
     df1 = df1.reindex(range(max_len))
     df2 = df2.reindex(range(max_len))
 
-    # Create difference mask
     diff_mask = (df1.fillna("___NA___") != df2.fillna("___NA___"))
 
-    # Count differences
     total_diff = int(diff_mask.sum().sum())
     rows_with_diff = int(diff_mask.any(axis=1).sum())
     cols_with_diff = int(diff_mask.any(axis=0).sum())
 
-    # Create styled dataframes
     def style_df(df, other):
         def apply_style(row):
             styles = []
@@ -134,10 +129,63 @@ def compare_dataframes(df1: pd.DataFrame, df2: pd.DataFrame):
     return styled1, styled2, summary, diff_mask
 
 
+def diagnose_excel_file(file_bytes: bytes, filename: str) -> dict:
+    """Return detailed information about an Excel file"""
+    result = {
+        "filename": filename,
+        "size_kb": round(len(file_bytes) / 1024, 1),
+        "is_zip": False,
+        "sheet_names": [],
+        "error": None,
+        "engine_used": None,
+        "zip_files_sample": [],
+    }
+
+    # 1. Check if it's a valid ZIP (xlsx is a zip)
+    try:
+        with zipfile.ZipFile(BytesIO(file_bytes)) as zf:
+            result["is_zip"] = True
+            result["zip_files_sample"] = zf.namelist()[:20]
+    except Exception as e:
+        result["error"] = f"Not a valid ZIP/XLSX file: {e}"
+        return result
+
+    # 2. Try openpyxl
+    try:
+        from openpyxl import load_workbook
+        wb = load_workbook(BytesIO(file_bytes), read_only=True, data_only=True)
+        result["sheet_names"] = wb.sheetnames
+        result["engine_used"] = "openpyxl"
+        wb.close()
+        return result
+    except Exception as e:
+        result["openpyxl_error"] = str(e)
+
+    # 3. Try pandas ExcelFile
+    try:
+        xl = pd.ExcelFile(BytesIO(file_bytes), engine="openpyxl")
+        result["sheet_names"] = xl.sheet_names
+        result["engine_used"] = "pandas + openpyxl"
+        return result
+    except Exception as e:
+        result["pandas_error"] = str(e)
+
+    # 4. Last attempt - try without engine
+    try:
+        xl = pd.ExcelFile(BytesIO(file_bytes))
+        result["sheet_names"] = xl.sheet_names
+        result["engine_used"] = "pandas default"
+        return result
+    except Exception as e:
+        result["error"] = f"All methods failed. Last error: {e}"
+
+    return result
+
+
 def combine_excel_files(files, add_source_column: bool = True, sheet_name: str | int = 0):
     """
     Combine multiple uploaded Excel/CSV files into one DataFrame.
-    Better detection of encrypted / empty / corrupted files.
+    Includes strong diagnostics.
     """
     dfs = []
     failed_files = []
@@ -151,56 +199,45 @@ def combine_excel_files(files, add_source_column: bool = True, sheet_name: str |
             # ---------- CSV ----------
             if name.lower().endswith(".csv"):
                 df = pd.read_csv(BytesIO(data))
-            
+                if add_source_column:
+                    df.insert(0, "Source_File", name)
+                dfs.append(df)
+                continue
+
             # ---------- Excel ----------
-            else:
-                # Quick check: is the file encrypted?
-                is_encrypted = False
-                try:
-                    from openpyxl import load_workbook
-                    load_workbook(BytesIO(data), read_only=True)
-                except Exception as e:
-                    error_msg = str(e).lower()
-                    if "password" in error_msg or "encrypted" in error_msg or "file is not a zip file" in error_msg:
-                        is_encrypted = True
+            # First run diagnosis
+            diag = diagnose_excel_file(data, name)
 
-                if is_encrypted:
-                    raise ValueError(
-                        "This file is password-protected (encrypted).\n"
-                        "→ You must open it with the correct password in Excel first,\n"
-                        "  then Save As a new unprotected file, and upload that version."
-                    )
+            if diag.get("error") and not diag.get("sheet_names"):
+                raise ValueError(
+                    f"Could not read file.\n\n"
+                    f"Size: {diag['size_kb']} KB\n"
+                    f"Is ZIP: {diag['is_zip']}\n"
+                    f"Error: {diag.get('error') or diag.get('openpyxl_error') or diag.get('pandas_error')}"
+                )
 
-                # Try normal reading
-                try:
-                    df = pd.read_excel(BytesIO(data), engine="openpyxl", sheet_name=sheet_name)
-                except Exception as e1:
-                    # Fallback 1: let pandas choose engine
-                    try:
-                        f.seek(0)
-                        df = pd.read_excel(f, sheet_name=sheet_name)
-                    except Exception as e2:
-                        # Fallback 2: list available sheets
-                        try:
-                            xl = pd.ExcelFile(BytesIO(data), engine="openpyxl")
-                            if not xl.sheet_names:
-                                raise ValueError(
-                                    "File contains 0 worksheets.\n"
-                                    "Possible reasons:\n"
-                                    "• File is password-protected for opening\n"
-                                    "• File is corrupted or empty\n"
-                                    "• File is not a real .xlsx (maybe renamed)"
-                                )
-                            first_sheet = xl.sheet_names[0]
-                            df = pd.read_excel(BytesIO(data), engine="openpyxl", sheet_name=first_sheet)
-                            st.info(f"ℹ️ `{name}` → used first available sheet: **{first_sheet}**")
-                        except Exception as e3:
-                            raise ValueError(
-                                f"Could not read the file.\n\n"
-                                f"openpyxl: {e1}\n"
-                                f"pandas: {e2}\n"
-                                f"fallback: {e3}"
-                            )
+            if not diag["sheet_names"]:
+                raise ValueError(
+                    f"File contains **0 worksheets**.\n\n"
+                    f"Size: {diag['size_kb']} KB\n"
+                    f"Is valid ZIP: {diag['is_zip']}\n"
+                    f"This usually means the file is corrupted or not a real Excel file."
+                )
+
+            # Choose sheet
+            target_sheet = sheet_name
+            if isinstance(sheet_name, int):
+                if sheet_name >= len(diag["sheet_names"]):
+                    target_sheet = diag["sheet_names"][0]
+                    st.info(f"ℹ️ `{name}`: requested sheet index {sheet_name} not found → using **{target_sheet}**")
+                else:
+                    target_sheet = diag["sheet_names"][sheet_name]
+            elif sheet_name not in diag["sheet_names"]:
+                target_sheet = diag["sheet_names"][0]
+                st.info(f"ℹ️ `{name}`: sheet '{sheet_name}' not found → using **{target_sheet}**")
+
+            # Read the data
+            df = pd.read_excel(BytesIO(data), engine="openpyxl", sheet_name=target_sheet)
 
             if add_source_column:
                 df.insert(0, "Source_File", name)
@@ -211,20 +248,20 @@ def combine_excel_files(files, add_source_column: bool = True, sheet_name: str |
             failed_files.append((name, str(e)))
             st.warning(f"⚠️ Could not read `{name}`")
 
-    # Show detailed errors
+    # Show detailed errors + diagnosis
     if failed_files:
         with st.expander("🔍 Details of failed files", expanded=True):
             for name, err in failed_files:
-                st.markdown(f"**{name}**")
+                st.markdown(f"### {name}")
                 st.code(err, language="text")
 
-            st.info(
-                "**Common fix for '0 worksheets' / encrypted files:**\n\n"
-                "1. Open the file in Excel with the correct password\n"
-                "2. Click **File → Save As**\n"
-                "3. Save it as a new `.xlsx` file (**without** password)\n"
-                "4. Upload the new unprotected file here"
-            )
+                st.markdown("**Possible causes & solutions:**")
+                st.markdown("""
+- File is corrupted → open it in Excel and do **File → Save As** a new file
+- File is actually an old `.xls` format renamed to `.xlsx` → rename it to `.xls` and try again
+- File only contains charts / images / no data sheets
+- File was created by a non-standard program
+                """)
 
     if not dfs:
         return None
@@ -464,7 +501,6 @@ with tab2:
 
     if file1 and file2:
         try:
-            # Read files
             def read_file(f):
                 if f.name.lower().endswith(".csv"):
                     return pd.read_csv(f)
@@ -480,7 +516,6 @@ with tab2:
                 with st.spinner("Comparing tables..."):
                     styled1, styled2, summary, diff_mask = compare_dataframes(df1, df2)
 
-                    # Summary
                     st.markdown("### 📈 Comparison Summary")
                     m1, m2, m3, m4 = st.columns(4)
                     m1.metric("Total Differences", summary["total_differences"])
@@ -493,7 +528,6 @@ with tab2:
                     else:
                         st.warning(f"Found **{summary['total_differences']}** different cells.")
 
-                    # Side by side view
                     st.markdown("### 🔍 Side-by-Side Comparison (Differences highlighted in red)")
                     c1, c2 = st.columns(2)
 
@@ -505,21 +539,18 @@ with tab2:
                         st.markdown(f"**Table B — {file2.name}**")
                         st.dataframe(styled2, use_container_width=True, height=400)
 
-                    # Only different rows
                     if summary["total_differences"] > 0:
                         st.markdown("### 🧾 Only Rows That Have Differences")
                         diff_rows = diff_mask.any(axis=1)
                         only_diff1 = df1[diff_rows].copy()
                         only_diff2 = df2[diff_rows].copy()
 
-                        # Add a marker
                         only_diff1.insert(0, "Source", "Table A")
                         only_diff2.insert(0, "Source", "Table B")
 
                         combined = pd.concat([only_diff1, only_diff2]).sort_index()
                         st.dataframe(combined, use_container_width=True, height=300)
 
-                        # Download difference report
                         csv_diff = combined.to_csv(index=True).encode("utf-8")
                         st.download_button(
                             "⬇️ Download Difference Report (CSV)",
@@ -569,7 +600,6 @@ with tab3:
         if st.button("🔗 Combine Files", type="primary", use_container_width=True):
             with st.spinner("Combining files..."):
                 try:
-                    # Parse sheet choice
                     try:
                         sheet = int(sheet_choice)
                     except ValueError:
@@ -597,7 +627,6 @@ with tab3:
         st.markdown("### Preview of Combined Data")
         st.dataframe(st.session_state.combined_df, use_container_width=True, height=400)
 
-        # Download options
         c1, c2 = st.columns(2)
         with c1:
             csv_data = st.session_state.combined_df.to_csv(index=False).encode("utf-8")
@@ -623,6 +652,23 @@ with tab3:
         if not uploaded_files:
             st.info("Upload at least one file to start combining.")
 
+    # ---------- Quick File Tester ----------
+    st.markdown("---")
+    st.subheader("🩺 Test a single file (recommended when having problems)")
+    test_file = st.file_uploader("Upload one problematic file to diagnose", type=["xlsx", "xls"], key="test_file")
+
+    if test_file:
+        with st.spinner("Diagnosing..."):
+            diag = diagnose_excel_file(test_file.getvalue(), test_file.name)
+
+            st.write("**Diagnosis result:**")
+            st.json(diag)
+
+            if diag.get("sheet_names"):
+                st.success(f"✅ Sheets found: `{diag['sheet_names']}`")
+            else:
+                st.error("❌ No worksheets found. The file is likely corrupted or not a real Excel file.")
+
 
 # =========================================================
 # TAB 4: About
@@ -640,22 +686,20 @@ with tab4:
 
     ---
 
-    **How comparison works:**
-    - Cells that are different are highlighted in **light red**
-    - You can see a summary of total differences
-    - Only rows that contain differences can be exported
-
     **How combining works:**
     - Files are stacked vertically (row-wise)
-    - Columns are automatically aligned (outer join)
+    - Columns are automatically aligned
     - Optional `Source_File` column tracks origin of each row
-    - Detects password-protected (encrypted) files and gives clear instructions
+    - Strong diagnostics for problematic files
 
     ---
 
-    **Important Note about "0 worksheets" error:**
-    This almost always means the file is **password-protected for opening**.  
-    You must open it in Excel with the correct password → Save As a new unprotected file → then upload the new file.
+    **Important:**  
+    If you see **"0 worksheets found"**, the file is almost always:
+    - Corrupted, or
+    - Not a real `.xlsx` file (sometimes old `.xls` renamed)
+
+    Use the **🩺 Test a single file** tool in the Combine tab to get detailed information.
 
     ---
 

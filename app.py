@@ -128,37 +128,37 @@ def compare_dataframes(df1: pd.DataFrame, df2: pd.DataFrame):
 
 
 def diagnose_excel_file(file_bytes: bytes, filename: str) -> dict:
-    """Return detailed information about an Excel file + inspect workbook.xml"""
+    """Strong diagnosis + try to extract sheet names manually from workbook.xml"""
     result = {
         "filename": filename,
         "size_kb": round(len(file_bytes) / 1024, 1),
         "is_zip": False,
         "sheet_names": [],
+        "manual_sheet_names": [],
         "error": None,
         "engine_used": None,
         "zip_files_sample": [],
-        "workbook_xml_preview": None,
         "workbook_xml_sheets_section": None,
     }
 
     try:
         with zipfile.ZipFile(BytesIO(file_bytes)) as zf:
             result["is_zip"] = True
-            result["zip_files_sample"] = zf.namelist()[:25]
+            namelist = zf.namelist()
+            result["zip_files_sample"] = namelist[:30]
 
-            # Try to read workbook.xml
-            if "xl/workbook.xml" in zf.namelist():
-                workbook_content = zf.read("xl/workbook.xml").decode("utf-8", errors="ignore")
-                result["workbook_xml_preview"] = workbook_content[:2000]
-
-                # Extract the <sheets> section
-                sheets_match = re.search(r"<sheets[^>]*>.*?</sheets>", workbook_content, re.DOTALL | re.IGNORECASE)
+            if "xl/workbook.xml" in namelist:
+                content = zf.read("xl/workbook.xml").decode("utf-8", errors="ignore")
+                
+                sheets_match = re.search(r"<sheets[^>]*>.*?</sheets>", content, re.DOTALL | re.IGNORECASE)
                 if sheets_match:
                     result["workbook_xml_sheets_section"] = sheets_match.group(0)
+                    names = re.findall(r'name="([^"]+)"', sheets_match.group(0))
+                    result["manual_sheet_names"] = names
                 else:
-                    result["workbook_xml_sheets_section"] = "❌ No <sheets> section found in workbook.xml"
+                    result["workbook_xml_sheets_section"] = "❌ No <sheets> section found"
             else:
-                result["workbook_xml_preview"] = "❌ xl/workbook.xml not found in the file"
+                result["workbook_xml_sheets_section"] = "❌ xl/workbook.xml missing"
     except Exception as e:
         result["error"] = f"ZIP error: {e}"
         return result
@@ -170,28 +170,44 @@ def diagnose_excel_file(file_bytes: bytes, filename: str) -> dict:
         result["sheet_names"] = wb.sheetnames
         result["engine_used"] = "openpyxl"
         wb.close()
-        return result
     except Exception as e:
         result["openpyxl_error"] = str(e)
 
-    # Try pandas
-    try:
-        xl = pd.ExcelFile(BytesIO(file_bytes), engine="openpyxl")
-        result["sheet_names"] = xl.sheet_names
-        result["engine_used"] = "pandas + openpyxl"
-        return result
-    except Exception as e:
-        result["pandas_error"] = str(e)
-
-    try:
-        xl = pd.ExcelFile(BytesIO(file_bytes))
-        result["sheet_names"] = xl.sheet_names
-        result["engine_used"] = "pandas default"
-        return result
-    except Exception as e:
-        result["error"] = f"All methods failed. Last error: {e}"
-
     return result
+
+
+def force_read_excel(file_bytes: bytes, preferred_sheet: str | int = 0):
+    """
+    Force-read an Excel file even when openpyxl reports 0 sheets.
+    """
+    # 1. Try normal openpyxl
+    try:
+        return pd.read_excel(BytesIO(file_bytes), engine="openpyxl", sheet_name=preferred_sheet)
+    except Exception:
+        pass
+
+    # 2. Try calamine (much more tolerant) if installed
+    try:
+        return pd.read_excel(BytesIO(file_bytes), engine="calamine", sheet_name=preferred_sheet)
+    except Exception:
+        pass
+
+    # 3. Try openpyxl with different settings
+    try:
+        from openpyxl import load_workbook
+        wb = load_workbook(BytesIO(file_bytes), read_only=False, data_only=True, keep_links=False)
+        
+        if wb.worksheets:
+            ws = wb.worksheets[0]
+            data = list(ws.values)
+            if data and len(data) > 0:
+                # First row as header
+                headers = [str(c) if c is not None else f"Column_{i}" for i, c in enumerate(data[0])]
+                df = pd.DataFrame(data[1:], columns=headers)
+                return df
+        raise ValueError("No readable worksheets found even with force load")
+    except Exception as e:
+        raise ValueError(f"All reading methods failed.\nLast error: {e}")
 
 
 def combine_excel_files(files, add_source_column: bool = True, sheet_name: str | int = 0):
@@ -206,35 +222,9 @@ def combine_excel_files(files, add_source_column: bool = True, sheet_name: str |
 
             if name.lower().endswith(".csv"):
                 df = pd.read_csv(BytesIO(data))
-                if add_source_column:
-                    df.insert(0, "Source_File", name)
-                dfs.append(df)
-                continue
-
-            # Diagnosis first
-            diag = diagnose_excel_file(data, name)
-
-            if not diag.get("sheet_names"):
-                raise ValueError(
-                    f"File contains **0 worksheets** according to openpyxl.\n\n"
-                    f"Size: {diag['size_kb']} KB\n"
-                    f"Is ZIP: {diag['is_zip']}\n"
-                    f"Sheets section: {diag.get('workbook_xml_sheets_section', 'N/A')}"
-                )
-
-            # Choose sheet
-            target_sheet = sheet_name
-            if isinstance(sheet_name, int):
-                if sheet_name >= len(diag["sheet_names"]):
-                    target_sheet = diag["sheet_names"][0]
-                    st.info(f"ℹ️ `{name}`: using sheet **{target_sheet}**")
-                else:
-                    target_sheet = diag["sheet_names"][sheet_name]
-            elif sheet_name not in diag["sheet_names"]:
-                target_sheet = diag["sheet_names"][0]
-                st.info(f"ℹ️ `{name}`: using sheet **{target_sheet}**")
-
-            df = pd.read_excel(BytesIO(data), engine="openpyxl", sheet_name=target_sheet)
+            else:
+                # Use the force reader
+                df = force_read_excel(data, preferred_sheet=sheet_name)
 
             if add_source_column:
                 df.insert(0, "Source_File", name)
@@ -250,6 +240,11 @@ def combine_excel_files(files, add_source_column: bool = True, sheet_name: str |
             for name, err in failed_files:
                 st.markdown(f"### {name}")
                 st.code(err, language="text")
+
+                st.info(
+                    "Try installing the more tolerant engine:\n\n"
+                    "```bash\npip install python-calamine\n```"
+                )
 
     if not dfs:
         return None
@@ -624,7 +619,7 @@ with tab3:
 
     # ---------- Diagnostic Tool ----------
     st.markdown("---")
-    st.subheader("🩺 Test a single file (recommended)")
+    st.subheader("🩺 Test a single file")
     test_file = st.file_uploader("Upload one problematic file to diagnose", type=["xlsx", "xls"], key="test_file")
 
     if test_file:
@@ -635,9 +630,11 @@ with tab3:
             st.json(diag)
 
             if diag.get("sheet_names"):
-                st.success(f"✅ Sheets found: `{diag['sheet_names']}`")
+                st.success(f"✅ openpyxl sheets: `{diag['sheet_names']}`")
+            elif diag.get("manual_sheet_names"):
+                st.warning(f"openpyxl found 0 sheets, but manual parse found: `{diag['manual_sheet_names']}`")
             else:
-                st.error("❌ openpyxl found 0 worksheets")
+                st.error("❌ No sheets detected")
 
             if diag.get("workbook_xml_sheets_section"):
                 st.markdown("### `<sheets>` section from workbook.xml")
@@ -656,18 +653,10 @@ with tab4:
     1. **🔓 Unlock Excel** – Remove worksheet / workbook / VBA protection
     2. **📊 Editable Table** – Edit data like Excel
     3. **🔍 Compare Tables** – Highlight differences between two files
-    4. **📎 Combine Excels** – Merge multiple files into one
+    4. **📎 Combine Excels** – Merge multiple files into one (with force-read for broken files)
 
     ---
 
-    **About the "0 worksheets" problem:**
-
-    Even if `Sheet1.xml` exists inside the file, openpyxl may still report 0 sheets  
-    if the `workbook.xml` is missing or has a broken `<sheets>` section.
-
-    Use the **🩺 Test a single file** tool to inspect the internal structure.
-
-    ---
-
-    Made with ❤️ using Streamlit + pandas + openpyxl
-    """)
+    **Recommended:**
+    ```bash
+    pip install python-calamine

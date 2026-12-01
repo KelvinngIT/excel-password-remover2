@@ -134,6 +134,47 @@ def compare_dataframes(df1: pd.DataFrame, df2: pd.DataFrame):
     return styled1, styled2, summary, diff_mask
 
 
+def combine_excel_files(files, add_source_column: bool = True, sheet_name: str | int = 0):
+    """
+    Combine multiple uploaded Excel/CSV files into one DataFrame.
+    
+    Parameters
+    ----------
+    files : list of UploadedFile
+    add_source_column : bool
+        Whether to add a column indicating the original filename
+    sheet_name : str or int
+        Which sheet to read from Excel files (default first sheet)
+    
+    Returns
+    -------
+    pd.DataFrame
+        Combined dataframe
+    """
+    dfs = []
+    for f in files:
+        name = f.name
+        try:
+            if name.lower().endswith(".csv"):
+                df = pd.read_csv(f)
+            else:
+                df = pd.read_excel(f, engine="openpyxl", sheet_name=sheet_name)
+            
+            if add_source_column:
+                df.insert(0, "Source_File", name)
+            
+            dfs.append(df)
+        except Exception as e:
+            st.warning(f"⚠️ Could not read `{name}`: {e}")
+    
+    if not dfs:
+        return None
+    
+    # Outer join on columns so different schemas are still combined
+    combined = pd.concat(dfs, ignore_index=True, sort=False)
+    return combined
+
+
 # ==================== SESSION STATE ====================
 defaults = {
     "logged_in": False,
@@ -144,6 +185,7 @@ defaults = {
     "unlocked_bytes": None,
     "unlocked_name": None,
     "df": None,
+    "combined_df": None,
 }
 for key, value in defaults.items():
     if key not in st.session_state:
@@ -232,7 +274,12 @@ st.title("🔓 Excel Unlocker + Editor + Compare")
 st.markdown(f"Welcome, **{st.session_state.user_email}**!")
 
 # ==================== TABS ====================
-tab1, tab2, tab3 = st.tabs(["🔓 Unlock & Edit", "📊 Compare Two Tables", "ℹ️ About"])
+tab1, tab2, tab3, tab4 = st.tabs([
+    "🔓 Unlock & Edit",
+    "📊 Compare Two Tables",
+    "📎 Combine Excels",
+    "ℹ️ About"
+])
 
 # =========================================================
 # TAB 1: Unlock & Edit
@@ -431,17 +478,107 @@ with tab2:
 
 
 # =========================================================
-# TAB 3: About
+# TAB 3: Combine Excels
 # =========================================================
 with tab3:
+    st.subheader("📎 Combine Multiple Excel / CSV Files")
+    st.markdown("""
+    Upload **two or more** Excel (`.xlsx` / `.xls`) or CSV files.  
+    They will be stacked vertically (rows combined). Different column sets are automatically aligned.
+    """)
+
+    uploaded_files = st.file_uploader(
+        "Select multiple files",
+        type=["xlsx", "xls", "csv"],
+        accept_multiple_files=True,
+        key="combine_uploader"
+    )
+
+    col_opt1, col_opt2 = st.columns(2)
+    with col_opt1:
+        add_source = st.checkbox("Add 'Source_File' column", value=True,
+                                 help="Adds a column showing which original file each row came from")
+    with col_opt2:
+        sheet_choice = st.text_input(
+            "Sheet name / index (Excel only)",
+            value="0",
+            help="Leave as 0 for the first sheet, or type an exact sheet name"
+        )
+
+    if uploaded_files and len(uploaded_files) >= 1:
+        st.info(f"📂 {len(uploaded_files)} file(s) selected")
+
+        if st.button("🔗 Combine Files", type="primary", use_container_width=True):
+            with st.spinner("Combining files..."):
+                try:
+                    # Parse sheet choice
+                    try:
+                        sheet = int(sheet_choice)
+                    except ValueError:
+                        sheet = sheet_choice
+
+                    combined = combine_excel_files(
+                        uploaded_files,
+                        add_source_column=add_source,
+                        sheet_name=sheet
+                    )
+
+                    if combined is None or combined.empty:
+                        st.error("No data could be combined.")
+                    else:
+                        st.session_state.combined_df = combined
+                        st.success(
+                            f"✅ Combined successfully!  \n"
+                            f"**{combined.shape[0]} rows × {combined.shape[1]} columns**"
+                        )
+                except Exception as e:
+                    st.error(f"Error while combining: {e}")
+                    st.session_state.combined_df = None
+
+    if st.session_state.combined_df is not None:
+        st.markdown("### Preview of Combined Data")
+        st.dataframe(st.session_state.combined_df, use_container_width=True, height=400)
+
+        # Download options
+        c1, c2 = st.columns(2)
+        with c1:
+            csv_data = st.session_state.combined_df.to_csv(index=False).encode("utf-8")
+            st.download_button(
+                "⬇️ Download as CSV",
+                data=csv_data,
+                file_name="combined_data.csv",
+                mime="text/csv",
+                use_container_width=True
+            )
+        with c2:
+            excel_buffer = BytesIO()
+            with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
+                st.session_state.combined_df.to_excel(writer, index=False, sheet_name="Combined")
+            st.download_button(
+                "⬇️ Download as Excel",
+                data=excel_buffer.getvalue(),
+                file_name="combined_data.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True
+            )
+    else:
+        if not uploaded_files:
+            st.info("Upload at least one file to start combining.")
+
+
+# =========================================================
+# TAB 4: About
+# =========================================================
+with tab4:
     st.markdown("""
     ### About this tool
 
-    This app combines three powerful features:
+    This app combines four powerful features:
 
     1. **🔓 Unlock Excel** – Remove worksheet / workbook / VBA protection
     2. **📊 Editable Table** – View and edit unlocked data like Excel
     3. **🔍 Compare Tables** – Upload two files and highlight all differences
+    4. **📎 Combine Excels** – Merge multiple Excel/CSV files into one
 
     ---
 
@@ -449,6 +586,11 @@ with tab3:
     - Cells that are different are highlighted in **light red**
     - You can see a summary of total differences
     - Only rows that contain differences can be exported
+
+    **How combining works:**
+    - Files are stacked vertically (row-wise)
+    - Columns are automatically aligned (outer join)
+    - Optional `Source_File` column tracks origin of each row
 
     ---
 

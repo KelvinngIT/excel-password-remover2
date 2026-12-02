@@ -97,6 +97,7 @@ def compare_dataframes(df1: pd.DataFrame, df2: pd.DataFrame):
     df1 = df1.reindex(range(max_len))
     df2 = df2.reindex(range(max_len))
 
+    # Safe comparison
     df1_cmp = df1.astype(object).where(pd.notna(df1), other="___NA___")
     df2_cmp = df2.astype(object).where(pd.notna(df2), other="___NA___")
     diff_mask = df1_cmp.astype(str) != df2_cmp.astype(str)
@@ -201,6 +202,7 @@ def force_read_excel(file_bytes: bytes, preferred_sheet: str | int = 0):
 
 
 def safe_read_uploaded_file(f):
+    """Robust reader for Streamlit UploadedFile"""
     data = f.getvalue()
     name = f.name.lower()
 
@@ -217,6 +219,7 @@ def safe_read_uploaded_file(f):
 
 
 def combine_excel_files(files, add_source_column: bool = True, sheet_name: str | int = 0):
+    """Combine multiple files and reliably add Source_File column"""
     dfs = []
     failed_files = []
 
@@ -230,9 +233,12 @@ def combine_excel_files(files, add_source_column: bool = True, sheet_name: str |
             else:
                 df = force_read_excel(data, preferred_sheet=sheet_name)
 
+            # Always make a clean copy
             df = df.copy()
 
+            # Add source file name as the FIRST column
             if add_source_column:
+                # Remove the column if it already exists (to avoid duplicates)
                 if "Source_File" in df.columns:
                     df = df.drop(columns=["Source_File"])
                 df.insert(0, "Source_File", name)
@@ -248,12 +254,15 @@ def combine_excel_files(files, add_source_column: bool = True, sheet_name: str |
             for name, err in failed_files:
                 st.markdown(f"### {name}")
                 st.code(err, language="text")
+                st.info("Try installing: `pip install python-calamine`")
 
     if not dfs:
         return None
 
+    # Combine everything
     combined = pd.concat(dfs, ignore_index=True, sort=False)
 
+    # Make sure Source_File is the first column even after concat
     if add_source_column and "Source_File" in combined.columns:
         cols = ["Source_File"] + [c for c in combined.columns if c != "Source_File"]
         combined = combined[cols]
@@ -272,8 +281,6 @@ defaults = {
     "unlocked_name": None,
     "df": None,
     "combined_df": None,
-    "attachment_file": None,
-    "attachment_name": None,
 }
 for key, value in defaults.items():
     if key not in st.session_state:
@@ -370,7 +377,7 @@ tab1, tab2, tab3, tab4 = st.tabs([
 ])
 
 # =========================================================
-# TAB 1: Unlock & Edit + Attachment Feature
+# TAB 1: Unlock & Edit
 # =========================================================
 with tab1:
     st.markdown("""
@@ -378,6 +385,8 @@ with tab1:
     - Worksheet protection (edit lock)
     - Workbook structure protection
     - VBA project password (optional)
+
+    **Note:** It does **not** remove the password required to *open* the file.
     """)
 
     uploaded_file = st.file_uploader(
@@ -416,6 +425,13 @@ with tab1:
                         st.success("✅ File unlocked successfully!")
                         st.warning(f"Could not load data into editable table: {e}")
 
+                    if remove_vba:
+                        st.warning(
+                            "VBA note: After opening the unlocked file, Excel may show a recovery message. "
+                            "Go to VBA Editor (Alt+F11) → Tools → VBAProject Properties → Protection "
+                            "and uncheck 'Lock project for viewing'."
+                        )
+
                 except Exception as e:
                     st.error(f"Error while processing file: {e}")
                     st.session_state.unlocked_bytes = None
@@ -435,27 +451,6 @@ with tab1:
     st.subheader("📊 Excel-like Editable Table")
 
     if st.session_state.df is not None:
-
-        # ========== NEW: Add Image / PDF Column ==========
-        st.markdown("### 📎 Add Image or PDF as Attachment Column")
-
-        attachment_file = st.file_uploader(
-            "Upload an Image or PDF",
-            type=["png", "jpg", "jpeg", "gif", "webp", "pdf"],
-            key="attachment_uploader"
-        )
-
-        if attachment_file is not None:
-            if st.button("➕ Add 'Attachment' Column", type="secondary"):
-                filename = attachment_file.name
-                st.session_state.df["Attachment"] = filename
-                st.session_state.attachment_file = attachment_file.getvalue()
-                st.session_state.attachment_name = filename
-                st.success(f"✅ Column **Attachment** added with value: `{filename}`")
-                st.rerun()
-
-        # =================================================
-
         edited_df = st.data_editor(
             st.session_state.df,
             num_rows="dynamic",
@@ -465,39 +460,27 @@ with tab1:
         )
         st.session_state.df = edited_df
 
-        col1, col2, col3 = st.columns(3)
-
+        col1, col2 = st.columns(2)
         with col1:
             csv = edited_df.to_csv(index=False).encode("utf-8")
             st.download_button(
-                "⬇️ Download as CSV",
+                "⬇️ Download Edited as CSV",
                 data=csv,
                 file_name="edited_data.csv",
                 mime="text/csv",
                 use_container_width=True
             )
-
         with col2:
             output = BytesIO()
             with pd.ExcelWriter(output, engine="openpyxl") as writer:
                 edited_df.to_excel(writer, index=False)
             st.download_button(
-                "⬇️ Download as Excel",
+                "⬇️ Download Edited as Excel",
                 data=output.getvalue(),
                 file_name="edited_unlocked.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True
             )
-
-        with col3:
-            if st.session_state.attachment_file is not None:
-                st.download_button(
-                    "⬇️ Download Attachment",
-                    data=st.session_state.attachment_file,
-                    file_name=st.session_state.attachment_name,
-                    use_container_width=True
-                )
-
     else:
         st.info("Upload a file and click **🚀 Unlock File** to see the editable table here.")
 
@@ -584,11 +567,14 @@ with tab2:
 
 
 # =========================================================
-# TAB 3: Combine Excels
+# TAB 3: Combine Excels  ← Improved with reliable Source_File
 # =========================================================
 with tab3:
     st.subheader("📎 Combine Multiple Excel / CSV Files")
-    st.markdown("Upload multiple files. They will be stacked vertically.")
+    st.markdown("""
+    Upload multiple Excel (`.xlsx` / `.xls`) or CSV files.  
+    They will be stacked vertically. Different column sets are automatically aligned.
+    """)
 
     uploaded_files = st.file_uploader(
         "Select multiple files",
@@ -624,23 +610,41 @@ with tab3:
                         st.error("No data could be combined.")
                     else:
                         st.session_state.combined_df = combined
-                        st.success(f"✅ Combined successfully! **{combined.shape[0]} rows × {combined.shape[1]} columns**")
+                        st.success(
+                            f"✅ Combined successfully!  \n"
+                            f"**{combined.shape[0]} rows × {combined.shape[1]} columns**"
+                        )
+                        
+                        if add_source and "Source_File" in combined.columns:
+                            st.info(f"📁 Source file names have been added in the first column (`Source_File`).")
                 except Exception as e:
                     st.error(f"Error: {e}")
+                    st.exception(e)
                     st.session_state.combined_df = None
 
     if st.session_state.combined_df is not None:
         st.markdown("### Preview of Combined Data")
-        st.dataframe(st.session_state.combined_df.head(100), use_container_width=True, height=400)
+        
+        # Show first few rows highlighting the Source_File column
+        preview_df = st.session_state.combined_df.head(100)
+        st.dataframe(preview_df, use_container_width=True, height=400)
+
+        st.caption(f"Showing first 100 rows of {len(st.session_state.combined_df)} total rows")
 
         c1, c2 = st.columns(2)
         with c1:
             csv_data = st.session_state.combined_df.to_csv(index=False).encode("utf-8")
-            st.download_button("⬇️ Download as CSV", data=csv_data, file_name="combined_data.csv", mime="text/csv", use_container_width=True)
+            st.download_button(
+                "⬇️ Download as CSV",
+                data=csv_data,
+                file_name="combined_data.csv",
+                mime="text/csv",
+                use_container_width=True
+            )
         with c2:
             excel_buffer = BytesIO()
             with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
-                st.session_state.combined_df.to_excel(writer, index=False)
+                st.session_state.combined_df.to_excel(writer, index=False, sheet_name="Combined")
             st.download_button(
                 "⬇️ Download as Excel",
                 data=excel_buffer.getvalue(),
@@ -648,6 +652,29 @@ with tab3:
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True
             )
+
+    # ---------- Diagnostic Tool ----------
+    st.markdown("---")
+    st.subheader("🩺 Test a single file")
+    test_file = st.file_uploader("Upload one problematic file to diagnose", type=["xlsx", "xls"], key="test_file")
+
+    if test_file:
+        with st.spinner("Diagnosing..."):
+            diag = diagnose_excel_file(test_file.getvalue(), test_file.name)
+
+            st.write("**Full Diagnosis:**")
+            st.json(diag)
+
+            if diag.get("sheet_names"):
+                st.success(f"✅ openpyxl sheets: `{diag['sheet_names']}`")
+            elif diag.get("manual_sheet_names"):
+                st.warning(f"openpyxl found 0 sheets, but manual parse found: `{diag['manual_sheet_names']}`")
+            else:
+                st.error("❌ No sheets detected")
+
+            if diag.get("workbook_xml_sheets_section"):
+                st.markdown("### `<sheets>` section from workbook.xml")
+                st.code(diag["workbook_xml_sheets_section"], language="xml")
 
 
 # =========================================================
@@ -657,15 +684,24 @@ with tab4:
     st.markdown("""
     ### About this tool
 
-    This app has the following features:
+    This app has four main features:
 
     1. **🔓 Unlock Excel** – Remove worksheet / workbook / VBA protection  
-    2. **📊 Editable Table** – Edit data like Excel + Add Image/PDF column  
+    2. **📊 Editable Table** – Edit data like Excel  
     3. **🔍 Compare Tables** – Highlight differences between two files  
-    4. **📎 Combine Excels** – Merge multiple files into one
+    4. **📎 Combine Excels** – Merge multiple files into one (with force-read for broken files)
 
     ---
 
-    **Recommended package:**
-    ```bash
-    pip install python-calamine
+    **Recommended extra package:**
+    """)
+    
+    st.code("pip install python-calamine", language="bash")
+    
+    st.markdown("""
+    This engine is much more tolerant with non-standard / broken Excel files.
+
+    ---
+
+    Made with ❤️ using Streamlit + pandas + openpyxl
+    """)

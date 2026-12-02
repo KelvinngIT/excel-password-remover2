@@ -81,6 +81,7 @@ def remove_excel_protection(file_bytes: bytes, filename: str, remove_vba: bool =
 
 
 def highlight_diff(val, other):
+    """Return CSS style for different cells"""
     if pd.isna(val) and pd.isna(other):
         return ""
     if str(val) != str(other):
@@ -89,15 +90,22 @@ def highlight_diff(val, other):
 
 
 def compare_dataframes(df1: pd.DataFrame, df2: pd.DataFrame):
+    """Compare two DataFrames and return styled versions + summary"""
+    # Align columns
     all_cols = list(dict.fromkeys(list(df1.columns) + list(df2.columns)))
     df1 = df1.reindex(columns=all_cols)
     df2 = df2.reindex(columns=all_cols)
 
+    # Align rows
     max_len = max(len(df1), len(df2))
     df1 = df1.reindex(range(max_len))
     df2 = df2.reindex(range(max_len))
 
-    diff_mask = (df1.fillna("___NA___") != df2.fillna("___NA___"))
+    # Safe string comparison (avoids mixed-type issues)
+    df1_cmp = df1.astype(object).where(pd.notna(df1), other="___NA___")
+    df2_cmp = df2.astype(object).where(pd.notna(df2), other="___NA___")
+    
+    diff_mask = (df1_cmp.astype(str) != df2_cmp.astype(str))
 
     total_diff = int(diff_mask.sum().sum())
     rows_with_diff = int(diff_mask.any(axis=1).sum())
@@ -124,7 +132,7 @@ def compare_dataframes(df1: pd.DataFrame, df2: pd.DataFrame):
         "shape2": df2.shape,
     }
 
-    return styled1, styled2, summary, diff_mask
+    return styled1, styled2, summary, diff_mask, df1, df2
 
 
 def diagnose_excel_file(file_bytes: bytes, filename: str) -> dict:
@@ -250,6 +258,24 @@ def combine_excel_files(files, add_source_column: bool = True, sheet_name: str |
         return None
 
     return pd.concat(dfs, ignore_index=True, sort=False)
+
+
+def safe_read_uploaded_file(f):
+    """Consistent and robust way to read Streamlit UploadedFile"""
+    data = f.getvalue()
+    name = f.name.lower()
+
+    if name.endswith(".csv"):
+        return pd.read_csv(BytesIO(data))
+    
+    # Excel
+    try:
+        return pd.read_excel(BytesIO(data), engine="openpyxl")
+    except Exception:
+        try:
+            return pd.read_excel(BytesIO(data), engine="calamine")
+        except Exception:
+            return pd.read_excel(BytesIO(data))
 
 
 # ==================== SESSION STATE ====================
@@ -468,7 +494,7 @@ with tab1:
 
 
 # =========================================================
-# TAB 2: Compare Two Tables
+# TAB 2: Compare Two Tables  ← FIXED
 # =========================================================
 with tab2:
     st.subheader("📊 Compare Two Excel Tables")
@@ -483,20 +509,18 @@ with tab2:
 
     if file1 and file2:
         try:
-            def read_file(f):
-                if f.name.lower().endswith(".csv"):
-                    return pd.read_csv(f)
-                else:
-                    return pd.read_excel(f, engine="openpyxl")
+            df1 = safe_read_uploaded_file(file1)
+            df2 = safe_read_uploaded_file(file2)
 
-            df1 = read_file(file1)
-            df2 = read_file(file2)
-
-            st.success(f"✅ Loaded successfully!\n- **Table A**: {df1.shape[0]} rows × {df1.shape[1]} columns\n- **Table B**: {df2.shape[0]} rows × {df2.shape[1]} columns")
+            st.success(
+                f"✅ Loaded successfully!\n"
+                f"- **Table A**: {df1.shape[0]} rows × {df1.shape[1]} columns\n"
+                f"- **Table B**: {df2.shape[0]} rows × {df2.shape[1]} columns"
+            )
 
             if st.button("🔍 Compare Tables", type="primary", use_container_width=True):
                 with st.spinner("Comparing tables..."):
-                    styled1, styled2, summary, diff_mask = compare_dataframes(df1, df2)
+                    styled1, styled2, summary, diff_mask, aligned_df1, aligned_df2 = compare_dataframes(df1, df2)
 
                     st.markdown("### 📈 Comparison Summary")
                     m1, m2, m3, m4 = st.columns(4)
@@ -515,23 +539,25 @@ with tab2:
 
                     with c1:
                         st.markdown(f"**Table A — {file1.name}**")
-                        st.dataframe(styled1, use_container_width=True, height=400)
+                        # Using Styler (highlighting works)
+                        st.dataframe(styled1, use_container_width=True, height=450)
 
                     with c2:
                         st.markdown(f"**Table B — {file2.name}**")
-                        st.dataframe(styled2, use_container_width=True, height=400)
+                        st.dataframe(styled2, use_container_width=True, height=450)
 
                     if summary["total_differences"] > 0:
                         st.markdown("### 🧾 Only Rows That Have Differences")
                         diff_rows = diff_mask.any(axis=1)
-                        only_diff1 = df1[diff_rows].copy()
-                        only_diff2 = df2[diff_rows].copy()
+                        
+                        only_diff1 = aligned_df1[diff_rows].copy()
+                        only_diff2 = aligned_df2[diff_rows].copy()
 
                         only_diff1.insert(0, "Source", "Table A")
                         only_diff2.insert(0, "Source", "Table B")
 
                         combined = pd.concat([only_diff1, only_diff2]).sort_index()
-                        st.dataframe(combined, use_container_width=True, height=300)
+                        st.dataframe(combined.astype(str), use_container_width=True, height=350)
 
                         csv_diff = combined.to_csv(index=True).encode("utf-8")
                         st.download_button(
@@ -543,7 +569,8 @@ with tab2:
                         )
 
         except Exception as e:
-            st.error(f"Error reading files: {e}")
+            st.error(f"Error reading/comparing files: {e}")
+            st.exception(e)   # shows full traceback for debugging
     else:
         st.info("Please upload **both** Table A and Table B to start comparison.")
 
@@ -554,7 +581,7 @@ with tab2:
 with tab3:
     st.subheader("📎 Combine Multiple Excel / CSV Files")
     st.markdown("""
-    Upload multiple Excel (`.xlsx` / `.xls`) or CSV files.  
+    Upload multiple Excel `.xlsx` / `.xls` or CSV files.  
     They will be stacked vertically. Different column sets are automatically aligned.
     """)
 
@@ -639,6 +666,7 @@ with tab3:
             if diag.get("workbook_xml_sheets_section"):
                 st.markdown("### `<sheets>` section from workbook.xml")
                 st.code(diag["workbook_xml_sheets_section"], language="xml")
+
 
 # =========================================================
 # TAB 4: About

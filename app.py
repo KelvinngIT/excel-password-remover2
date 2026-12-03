@@ -12,7 +12,7 @@ import numpy as np
 
 # ==================== PAGE CONFIG ====================
 st.set_page_config(
-    page_title="Excel Unlocker + Editor + Compare",
+    page_title="Excel Tools",
     page_icon="🔓",
     layout="wide"
 )
@@ -361,11 +361,11 @@ st.sidebar.markdown(
 # Main Content
 # ======================
 if not st.session_state.logged_in:
-    st.title("🔓 Excel Unlocker + Editor + Compare")
+    st.title("🔓 Excel Tools")
     st.info("👈 Please login with your email in the sidebar to continue.")
     st.stop()
 
-st.title("🔓 Excel Unlocker + Editor + Compare")
+st.title("🔓 Excel Tools")
 st.markdown(f"Welcome, **{st.session_state.user_email}**!")
 
 # ==================== TABS ====================
